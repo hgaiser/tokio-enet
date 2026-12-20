@@ -7,13 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
 
-- `Host::from_socket` and the `UdpSocketImpl` trait: run a host on an existing socket, such as a socket of a userspace network stack.
+- `Host::from_socket` and the `UdpSocketImpl` trait: run a host on an existing socket, such as a socket of a userspace network stack ([#5](https://github.com/hgaiser/tokio-enet/pull/5), @scottjab).
+- `HostConfig::intercept`, `Event::Intercepted` and `Host::send_to`: claim the datagrams of another protocol that shares the port, and answer them from the host's socket.
+- `Host::set_peer_address`: move a peer to a new address, for a client whose address changed.
 
 ### Changed
 
-- `Host::new` is replaced by `Host::bind(address, config)` and `Host::from_socket(socket, config)`. `HostConfig` no longer has `address`.
+- `Host::new` is replaced by `Host::bind(address, config)` and `Host::from_socket(socket, config)`, and `HostConfig` no longer has `address`. Replace `Host::new(HostConfig { address: Some(a), .. })` with `Host::bind(a, HostConfig { .. })`; a client-only host binds `0.0.0.0:0` or `[::]:0` ([#5](https://github.com/hgaiser/tokio-enet/pull/5)).
+- `Event` has a new variant, `Intercepted`: a `match` on it needs an arm for it.
+
+### Fixed
+
+- A host bound to `::` accepts IPv4 peers on every platform: the socket clears `IPV6_V6ONLY`, which FreeBSD and Windows set by default ([#4](https://github.com/hgaiser/tokio-enet/pull/4), @ocochard).
 
 ## [0.1.1] - 2026-06-14
 

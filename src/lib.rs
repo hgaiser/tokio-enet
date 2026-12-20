@@ -42,6 +42,7 @@
 //!                     println!("Received {} bytes from peer {peer_id} on channel {channel_id}",
 //!                              packet.len());
 //!                 }
+//!                 Event::Intercepted { .. } => {}
 //!             }
 //!         }
 //!     }

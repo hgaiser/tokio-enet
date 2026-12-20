@@ -35,6 +35,8 @@ pub enum Event {
         channel_id: u8,
         packet: Packet,
     },
+    /// A datagram that [`HostConfig::intercept`] claimed, before ENet read it.
+    Intercepted { address: SocketAddr, data: Vec<u8> },
 }
 
 /// Configuration for creating a host: its limits. Where the host sends and receives is the
@@ -49,6 +51,10 @@ pub struct HostConfig {
     pub incoming_bandwidth: u32,
     /// Outgoing bandwidth limit in bytes/sec. 0 = unlimited.
     pub outgoing_bandwidth: u32,
+    /// Claims datagrams that are not ENet's, such as another protocol sharing the port: a
+    /// datagram it returns true for is returned as [`Event::Intercepted`] and ENet never reads
+    /// it. Default: none.
+    pub intercept: Option<fn(&[u8]) -> bool>,
 }
 
 impl Default for HostConfig {
@@ -58,6 +64,7 @@ impl Default for HostConfig {
             channel_limit: 1,
             incoming_bandwidth: 0,
             outgoing_bandwidth: 0,
+            intercept: None,
         }
     }
 }
@@ -65,6 +72,7 @@ impl Default for HostConfig {
 /// An ENet host for communicating with peers.
 pub struct Host {
     socket: EnetSocket,
+    intercept: Option<fn(&[u8]) -> bool>,
     peers: Vec<Peer>,
     channel_limit: usize,
     incoming_bandwidth: u32,
@@ -141,6 +149,7 @@ impl Host {
 
         Ok(Self {
             socket,
+            intercept: config.intercept,
             peers,
             channel_limit,
             incoming_bandwidth: config.incoming_bandwidth,
@@ -210,6 +219,25 @@ impl Host {
             protocol::PROTOCOL_MINIMUM_CHANNEL_COUNT,
             protocol::PROTOCOL_MAXIMUM_CHANNEL_COUNT,
         );
+    }
+
+    /// Send a datagram that is not ENet's from the host's socket, such as an answer to an
+    /// [`Event::Intercepted`] datagram.
+    pub async fn send_to(&mut self, data: &[u8], address: SocketAddr) -> Result<usize, Error> {
+        self.socket.send_to(data, address).await
+    }
+
+    /// Move a peer to a new address, for a client whose address changed: datagrams from the new
+    /// address are the peer's from now on, and the peer's sends go there. Returns false when
+    /// there is no such peer. The caller decides whether the new address is trustworthy.
+    pub fn set_peer_address(&mut self, id: PeerId, address: SocketAddr) -> bool {
+        match self.peers.get_mut(id.0) {
+            Some(peer) => {
+                peer.address = address;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Access a peer by ID.
@@ -367,6 +395,16 @@ impl Host {
                 Ok(Ok((len, addr))) => {
                     self.total_received_data += len as u64;
                     self.total_received_packets += 1;
+
+                    if self
+                        .intercept
+                        .is_some_and(|intercept| intercept(&self.recv_buffer[..len]))
+                    {
+                        return Ok(Some(Event::Intercepted {
+                            address: addr,
+                            data: self.recv_buffer[..len].to_vec(),
+                        }));
+                    }
 
                     self.service_time = self.enet_time();
                     self.handle_incoming_packet(len, addr)?;

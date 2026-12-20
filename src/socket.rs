@@ -26,6 +26,12 @@ impl EnetSocket {
         socket.set_send_buffer_size(SEND_BUFFER_SIZE)?;
         if addr.is_ipv4() {
             socket.set_broadcast(true)?;
+        } else {
+            // Accept IPv4-mapped peers on a wildcard IPv6 bind. Without this the
+            // socket inherits the system default, which is dual-stack on Linux
+            // (net.ipv6.bindv6only=0) but IPv6-only on FreeBSD and Windows
+            // (net.inet6.ip6.v6only=1), silently dropping IPv4 clients.
+            socket.set_only_v6(false)?;
         }
         socket.bind(&addr.into())?;
 

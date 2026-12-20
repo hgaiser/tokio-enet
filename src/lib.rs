@@ -23,12 +23,11 @@
 //! #[tokio::main]
 //! async fn main() -> Result<(), tokio_enet::Error> {
 //!     let config = HostConfig {
-//!         address: Some("0.0.0.0:9999".parse().unwrap()),
 //!         peer_count: 32,
 //!         channel_limit: 2,
 //!         ..Default::default()
 //!     };
-//!     let mut host = Host::new(config)?;
+//!     let mut host = Host::bind("0.0.0.0:9999".parse().unwrap(), config)?;
 //!
 //!     loop {
 //!         if let Some(event) = host.service(Duration::from_millis(100)).await? {
@@ -64,3 +63,4 @@ pub use error::Error;
 pub use host::{Event, Host, HostConfig};
 pub use packet::{Packet, PacketMode};
 pub use peer::{PeerId, PeerState};
+pub use socket::UdpSocketImpl;

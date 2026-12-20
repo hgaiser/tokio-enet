@@ -12,7 +12,11 @@ type RecvFromFuture<'a> =
 /// A UDP socket usable by an ENet [`Host`](crate::Host).
 ///
 /// Implemented for [`tokio::net::UdpSocket`]. Implement this trait to run ENet
-/// over a custom transport, such as a userspace network stack.
+/// over a custom transport, such as a userspace network stack, and pass it to
+/// [`Host::from_socket`](crate::Host::from_socket).
+///
+/// The future of [`recv_from`](Self::recv_from) must be cancel safe, as tokio's is: the host
+/// drops it when its service timeout ends, and a datagram must not be lost when that happens.
 pub trait UdpSocketImpl: Send + Sync + 'static {
     /// Send data to the given address.
     fn send_to<'a>(&'a self, buf: &'a [u8], addr: SocketAddr) -> SendToFuture<'a>;

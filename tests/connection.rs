@@ -45,12 +45,11 @@ async fn connect_and_exchange_reliable() {
 
     // Create server host.
     let server_config = HostConfig {
-        address: Some("127.0.0.1:0".parse().unwrap()),
         peer_count: 4,
         channel_limit: 2,
         ..Default::default()
     };
-    let mut server = Host::new(server_config).unwrap();
+    let mut server = Host::bind("127.0.0.1:0".parse().unwrap(), server_config).unwrap();
     let server_addr = server.local_addr().unwrap();
 
     // Create client host.
@@ -59,7 +58,7 @@ async fn connect_and_exchange_reliable() {
         channel_limit: 2,
         ..Default::default()
     };
-    let mut client = Host::new(client_config).unwrap();
+    let mut client = Host::bind("127.0.0.1:0".parse().unwrap(), client_config).unwrap();
 
     // Client initiates connection.
     let peer_id = client.connect(server_addr, 2, 42).unwrap();
@@ -143,12 +142,11 @@ async fn disconnect_event() {
 
     // Set up server and client.
     let server_config = HostConfig {
-        address: Some("127.0.0.1:0".parse().unwrap()),
         peer_count: 1,
         channel_limit: 1,
         ..Default::default()
     };
-    let mut server = Host::new(server_config).unwrap();
+    let mut server = Host::bind("127.0.0.1:0".parse().unwrap(), server_config).unwrap();
     let server_addr = server.local_addr().unwrap();
 
     let client_config = HostConfig {
@@ -156,7 +154,7 @@ async fn disconnect_event() {
         channel_limit: 1,
         ..Default::default()
     };
-    let mut client = Host::new(client_config).unwrap();
+    let mut client = Host::bind("127.0.0.1:0".parse().unwrap(), client_config).unwrap();
 
     // Connect.
     let peer_id = client.connect(server_addr, 1, 0).unwrap();
@@ -203,12 +201,11 @@ async fn injected_socket_roundtrip() {
     let injected = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let server_addr = injected.local_addr().unwrap();
     let server_config = HostConfig {
-        socket: Some(std::sync::Arc::new(injected)),
         peer_count: 4,
         channel_limit: 2,
         ..Default::default()
     };
-    let mut server = Host::new(server_config).unwrap();
+    let mut server = Host::from_socket(std::sync::Arc::new(injected), server_config).unwrap();
     assert_eq!(server.local_addr().unwrap(), server_addr);
 
     // Client binds normally.
@@ -217,7 +214,7 @@ async fn injected_socket_roundtrip() {
         channel_limit: 2,
         ..Default::default()
     };
-    let mut client = Host::new(client_config).unwrap();
+    let mut client = Host::bind("127.0.0.1:0".parse().unwrap(), client_config).unwrap();
 
     let peer_id = client.connect(server_addr, 2, 7).unwrap();
     client.flush().await.unwrap();

@@ -37,17 +37,10 @@ pub enum Event {
     },
 }
 
-/// Configuration for creating a host.
+/// Configuration for creating a host: its limits. Where the host sends and receives is the
+/// constructor's argument ([`Host::bind`] or [`Host::from_socket`]).
+#[derive(Debug, Clone)]
 pub struct HostConfig {
-    /// Address to bind to. `None` for client-only hosts (uses ephemeral port).
-    ///
-    /// Ignored when [`HostConfig::socket`] is set.
-    pub address: Option<SocketAddr>,
-    /// Use an existing socket instead of binding a new OS socket.
-    ///
-    /// When set, [`HostConfig::address`] is ignored and the host sends and
-    /// receives through the provided socket implementation.
-    pub socket: Option<Arc<dyn UdpSocketImpl>>,
     /// Maximum number of peers. Default: 1.
     pub peer_count: usize,
     /// Maximum channels per peer. Default: 1.
@@ -58,24 +51,9 @@ pub struct HostConfig {
     pub outgoing_bandwidth: u32,
 }
 
-impl std::fmt::Debug for HostConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostConfig")
-            .field("address", &self.address)
-            .field("socket", &self.socket.as_ref().map(|_| "<custom>"))
-            .field("peer_count", &self.peer_count)
-            .field("channel_limit", &self.channel_limit)
-            .field("incoming_bandwidth", &self.incoming_bandwidth)
-            .field("outgoing_bandwidth", &self.outgoing_bandwidth)
-            .finish()
-    }
-}
-
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
-            address: None,
-            socket: None,
             peer_count: 1,
             channel_limit: 1,
             incoming_bandwidth: 0,
@@ -121,8 +99,21 @@ pub struct Host {
 }
 
 impl Host {
-    /// Create a new host bound to the given address.
-    pub fn new(config: HostConfig) -> Result<Self, Error> {
+    /// Create a host on a new UDP socket bound to `address`. A client that only connects can bind
+    /// port 0, such as `[::]:0` or `0.0.0.0:0`.
+    pub fn bind(address: SocketAddr, config: HostConfig) -> Result<Self, Error> {
+        Self::with_socket(EnetSocket::bind(address)?, config)
+    }
+
+    /// Create a host on an existing socket, such as a socket of a userspace network stack.
+    ///
+    /// The socket is used as it is: the host sets none of the options that [`Host::bind`] sets
+    /// (buffer sizes, address reuse, broadcast).
+    pub fn from_socket(socket: Arc<dyn UdpSocketImpl>, config: HostConfig) -> Result<Self, Error> {
+        Self::with_socket(EnetSocket::from_socket(socket), config)
+    }
+
+    fn with_socket(socket: EnetSocket, config: HostConfig) -> Result<Self, Error> {
         let peer_count = config.peer_count;
         if peer_count == 0 || peer_count > protocol::PROTOCOL_MAXIMUM_PEER_ID {
             return Err(Error::Protocol(format!(
@@ -135,16 +126,6 @@ impl Host {
             protocol::PROTOCOL_MINIMUM_CHANNEL_COUNT,
             protocol::PROTOCOL_MAXIMUM_CHANNEL_COUNT,
         );
-
-        let socket = match config.socket {
-            Some(socket) => EnetSocket::from_socket(socket),
-            None => {
-                let bind_addr = config
-                    .address
-                    .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
-                EnetSocket::bind(bind_addr)?
-            }
-        };
 
         let local_addr = socket.local_addr()?;
         tracing::info!(%local_addr, peer_count, channel_limit, "ENet host created");

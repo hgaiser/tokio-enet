@@ -37,7 +37,9 @@ pub struct Channel {
     pub(crate) outgoing_reliable_sequence_number: u16,
     pub(crate) outgoing_unreliable_sequence_number: u16,
     pub(crate) incoming_reliable_sequence_number: u16,
-    pub(crate) incoming_unreliable_sequence_number: u16,
+    /// The numbers of the newest unreliable command: that of the reliable command it was sent
+    /// after, and its own.
+    pub(crate) incoming_unreliable_order: (u16, u16),
     pub(crate) used_reliable_windows: u16,
     pub(crate) reliable_windows: [u16; PEER_RELIABLE_WINDOWS],
     pub(crate) incoming_reliable_commands: VecDeque<IncomingCommand>,
@@ -45,7 +47,51 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// Whether an unreliable command is newer than the newest one so far. A sender counts its
+    /// unreliable commands from 1 again after each reliable command, so the number of the reliable
+    /// command (`reliable_seq`) comes first.
+    pub(crate) fn is_newer_unreliable(&self, reliable_seq: u16, unreliable_seq: u16) -> bool {
+        let ahead = |a: u16, b: u16| a != b && a.wrapping_sub(b) <= 0x7FFF;
+        let (newest_reliable, newest) = self.incoming_unreliable_order;
+        ahead(reliable_seq, newest_reliable)
+            || (reliable_seq == newest_reliable && ahead(unreliable_seq, newest))
+    }
+
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreliable_commands_count_again_after_a_reliable_one() {
+        let mut channel = Channel::default();
+        for (order, newer) in [
+            ((0, 1), true),
+            ((0, 2), true),
+            ((0, 2), false),
+            // After the next reliable command.
+            ((1, 1), true),
+            ((0, 3), false),
+            ((1, 2), true),
+            // A sender that counts on, as this crate does.
+            ((3, 9), true),
+            ((u16::MAX, 10), false),
+        ] {
+            assert_eq!(
+                channel.is_newer_unreliable(order.0, order.1),
+                newer,
+                "{order:?}"
+            );
+            if newer {
+                channel.incoming_unreliable_order = order;
+            }
+        }
+        channel.incoming_unreliable_order = (u16::MAX, u16::MAX);
+        assert!(channel.is_newer_unreliable(u16::MAX, 0));
+        assert!(channel.is_newer_unreliable(0, 1));
     }
 }

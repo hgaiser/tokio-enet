@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Unreliable packets are no longer dropped after a reliable packet on the same channel. ENet senders count their unreliable packets from 1 again after each reliable one, which looked like old packets.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

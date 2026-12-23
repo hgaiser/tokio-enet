@@ -1241,11 +1241,12 @@ impl Host {
         let channel = &mut peer.channels[channel_id as usize];
 
         // Drop packets that are older than what we've already received.
-        if unreliable_seq.wrapping_sub(channel.incoming_unreliable_sequence_number) > 0x7FFF {
+        let reliable_seq = cmd_header.reliable_sequence_number;
+        if !channel.is_newer_unreliable(reliable_seq, unreliable_seq) {
             return Ok(());
         }
 
-        channel.incoming_unreliable_sequence_number = unreliable_seq;
+        channel.incoming_unreliable_order = (reliable_seq, unreliable_seq);
 
         let packet = Packet::new(&data, PacketMode::UnreliableSequenced);
         self.queue_receive_event(peer_idx, channel_id, packet);
@@ -1437,7 +1438,7 @@ impl Host {
 
         // Drop fragments for packets older than the most recent unreliable
         // sequence we've seen, matching the age check in handle_send_unreliable.
-        if start_seq.wrapping_sub(channel.incoming_unreliable_sequence_number) > 0x7FFF {
+        if !channel.is_newer_unreliable(cmd_header.reliable_sequence_number, start_seq) {
             return Ok(());
         }
 

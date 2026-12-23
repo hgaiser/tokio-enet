@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Host::service_until` lets a caller wake the receive wait without interrupting outgoing sends.
 
+## [0.2.1] - 2026-12-23
+
+### Fixed
+
+- Unreliable packets are no longer dropped after a reliable packet on the same channel, when the sender counts them from 1 again after each reliable one, as ENet does.
+- Fragments of unreliable packets now carry the number of the reliable packet before them, as ENet does. A host with this version drops the fragmented unreliable packets that version 0.2.0 or older sends after a reliable packet on the same channel.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

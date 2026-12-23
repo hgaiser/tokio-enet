@@ -354,6 +354,45 @@ impl Host {
 
     /// Poll for the next event. Returns `None` if no event occurs before the timeout.
     pub async fn service(&mut self, timeout: Duration) -> Result<Option<Event>, Error> {
+        self.service_inner(timeout, None::<std::future::Pending<()>>)
+            .await
+    }
+
+    /// Poll as in [`Self::service`], but also return `Ok(None)` if `wake` completes
+    /// while waiting for a datagram.
+    ///
+    /// Use this to resume the caller's loop when it has work to queue. Only the
+    /// receive wait is interruptible. Queued events may be returned before
+    /// `wake` is polled, and a wake never cancels an in-flight send.
+    ///
+    /// The same `wake` future is polled across receives and dropped on return.
+    /// It must be safe to cancel. To distinguish a wake from a timeout, record
+    /// the result in the future, for example
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # async fn example(host: &mut tokio_enet::Host, work: impl Future<Output = u32>) -> Result<(), tokio_enet::Error> {
+    /// let mut ready = None;
+    /// let event = host.service_until(Duration::from_millis(10), async {
+    ///     ready = Some(work.await);
+    /// }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn service_until(
+        &mut self,
+        timeout: Duration,
+        wake: impl Future<Output = ()>,
+    ) -> Result<Option<Event>, Error> {
+        self.service_inner(timeout, Some(wake)).await
+    }
+
+    async fn service_inner(
+        &mut self,
+        timeout: Duration,
+        wake: Option<impl Future<Output = ()>>,
+    ) -> Result<Option<Event>, Error> {
+        tokio::pin!(wake);
         self.service_time = self.enet_time();
 
         // 1. Check for already-queued dispatch events.
@@ -388,8 +427,15 @@ impl Host {
                 return Ok(None);
             }
 
-            let recv_result =
-                tokio::time::timeout(remaining, self.socket.recv_from(&mut self.recv_buffer)).await;
+            let receive =
+                tokio::time::timeout(remaining, self.socket.recv_from(&mut self.recv_buffer));
+            let recv_result = match wake.as_mut().as_pin_mut() {
+                Some(wake) => tokio::select! {
+                    result = receive => result,
+                    () = wake => return Ok(None),
+                },
+                None => receive.await,
+            };
 
             match recv_result {
                 Ok(Ok((len, addr))) => {

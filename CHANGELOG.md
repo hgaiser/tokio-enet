@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Host::service_until` lets a caller wake the receive wait without interrupting outgoing sends.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

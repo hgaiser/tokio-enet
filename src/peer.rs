@@ -495,7 +495,8 @@ impl Peer {
                     channel.outgoing_reliable_sequence_number
                 }
             } else {
-                0
+                // The receiver orders unreliable packets by the reliable one before them.
+                self.channels[channel_id as usize].outgoing_reliable_sequence_number
             };
 
             let header = CommandHeader {

@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### Added
+
+- `Throttle` and `Timeouts`, settings of a peer with named fields and defaults. The type `Peer` is exported too.
+
+### Changed
+
+- `Host::recv()` replaces `Host::service(timeout)`. It returns the next event, wakes up by itself for resends, pings and timeouts, and is cancel safe, so it works in a `tokio::select!`. Use `tokio::time::timeout` where a time limit is needed ([#6](https://github.com/hgaiser/tokio-enet/pull/6), @repparw).
+- `Host::flush` returns nothing: a datagram that cannot be sent counts as lost, and no longer stops the host.
+- `PeerId` is opaque and names one connection. `Host::peer`, `Host::peer_mut` and `Host::peers` no longer give a peer whose connection ended.
+- `Host::disconnect`, `Host::disconnect_later` and `Host::disconnect_now` replace the methods of `Peer`, and `Peer::reset` is gone. The host that calls `disconnect` gets `Event::Disconnect` once the other side confirmed it.
+- `PeerState` has three values: `Connecting`, `Connected` and `Disconnecting`.
+- `Peer::set_address` replaces `Host::set_peer_address`, `Peer::set_throttle` replaces `configure_throttle`, and `Peer::set_timeouts` replaces `set_timeout`.
+- `Peer::round_trip_time` and `Peer::set_ping_interval` use `Duration`.
+- `Packet::new` takes `impl Into<Vec<u8>>`, so a `Vec<u8>` is not copied.
+- `Event` and `Error` are `#[non_exhaustive]`: a `match` on them needs a `_` arm. `Error::InvalidPeerId` is gone.
+- A peer that no longer answers is gone after 5 to 30 seconds, as in ENet, and no longer always after 30. Set `Timeouts::minimum` to wait longer.
+
+### Fixed
+
+- A lost reliable packet is sent again after a few round trips, and no longer after 5 seconds.
+- Unsequenced packets keep arriving after the first 1023 of a connection.
+- Lost or repeated fragments no longer stop a channel for ever, and fragments of different unreliable packets are no longer mixed.
+- Small and fragmented reliable packets arrive in the order in which they were sent.
+- More than 32 small packets in one go are no longer dropped by the receiver.
+- `disconnect_now` tells the other side.
+- A connection to a C ENet host no longer sends its connect request again and again.
+- Events come in the order in which they happened: a disconnect no longer overtakes the last packets.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed

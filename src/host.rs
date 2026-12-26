@@ -311,7 +311,6 @@ impl Host {
 
         peer.queue_outgoing_command(header, command, 0);
         peer.last_send_time = self.service_time;
-        peer.last_receive_time = self.service_time;
 
         tracing::info!(peer_id = peer_idx, %address, "connecting to peer");
         Ok(PeerId(peer_idx))
@@ -560,11 +559,6 @@ impl Host {
                 command,
                 sent_time,
             )?;
-        }
-
-        // Update last receive time.
-        if let Some(idx) = peer_idx {
-            self.peers[idx].last_receive_time = self.service_time;
         }
 
         Ok(())
@@ -826,14 +820,11 @@ impl Host {
         peer.packet_throttle_acceleration = packet_throttle_acceleration;
         peer.packet_throttle_deceleration = packet_throttle_deceleration;
         // MTU can only decrease from host's default, not increase (C ENet behavior).
-        if mtu < peer.mtu {
-            peer.mtu = mtu;
-        }
+        peer.mtu = mtu.min(self.mtu);
         peer.window_size = window_size;
         peer.event_data = data;
         peer.setup_channels(channel_count);
         peer.last_send_time = self.service_time;
-        peer.last_receive_time = self.service_time;
 
         // Assign session IDs — C ENet swaps incoming/outgoing.
         // The remote peer's incoming session is our outgoing session and vice versa.
@@ -937,6 +928,11 @@ impl Host {
         let channel_count = (channel_count as usize)
             .clamp(protocol::PROTOCOL_MINIMUM_CHANNEL_COUNT, self.channel_limit);
 
+        // This answers the Connect command: a C ENet host does not acknowledge it separately.
+        peer.sent_reliable_commands.clear();
+        peer.outgoing_commands.clear();
+        peer.earliest_timeout = None;
+
         peer.outgoing_peer_id = outgoing_peer_id;
         peer.incoming_session_id = incoming_session_id;
         peer.outgoing_session_id = outgoing_session_id;
@@ -999,8 +995,7 @@ impl Host {
 
         // Calculate round trip time.
         let rtt = time::time_difference(service_time, full_sent_time).max(1);
-        peer.throttle(rtt);
-        peer.update_round_trip_time(rtt);
+        peer.update_round_trip_time(rtt, service_time);
 
         tracing::trace!(
             peer_id = peer_idx,
@@ -1010,7 +1005,7 @@ impl Host {
         );
 
         // C ENet resets earliest_timeout on every acknowledgement.
-        peer.earliest_timeout = 0;
+        peer.earliest_timeout = None;
 
         // Remove the acknowledged command from sent_reliable_commands.
         // Match on both channel_id AND reliable_sequence_number (seqs are per-channel).
@@ -1019,7 +1014,7 @@ impl Host {
         peer.sent_reliable_commands.retain(|cmd| {
             if !found
                 && cmd.header.channel_id == channel_id
-                && cmd.reliable_sequence_number == received_reliable_seq
+                && cmd.header.reliable_sequence_number == received_reliable_seq
             {
                 // Reduce reliable data in transit.
                 if cmd.packet_data_len > 0 {
@@ -1040,8 +1035,9 @@ impl Host {
         if !found {
             peer.outgoing_commands.retain(|cmd| {
                 if !found
+                    && cmd.send_attempts > 0
                     && cmd.header.channel_id == channel_id
-                    && cmd.reliable_sequence_number == received_reliable_seq
+                    && cmd.header.reliable_sequence_number == received_reliable_seq
                 {
                     acked_command_type = cmd.header.command & 0x0F;
                     found = true;
@@ -1547,25 +1543,25 @@ impl Host {
             return Ok(());
         }
 
-        // Track unsequenced window.
-        let index = unsequenced_group.wrapping_sub(peer.incoming_unsequenced_group);
-        if index >= peer::UNSEQUENCED_WINDOW_SIZE as u16 {
+        // Remember the groups of the newest window, to drop duplicates. A group ahead of it moves
+        // the window; one too far ahead is an old one, from before it.
+        let window = peer::UNSEQUENCED_WINDOW_SIZE as u16;
+        let index = unsequenced_group % window;
+        let ahead = unsequenced_group.wrapping_sub(peer.incoming_unsequenced_group);
+        if ahead >= peer::FREE_UNSEQUENCED_WINDOWS * window {
             return Ok(());
         }
-
-        if index >= peer::UNSEQUENCED_WINDOW_SIZE as u16 - 32 {
-            // Window shifted far enough, realign to window boundary.
-            peer.incoming_unsequenced_group = unsequenced_group
-                .wrapping_sub(unsequenced_group % peer::UNSEQUENCED_WINDOW_SIZE as u16);
+        if ahead >= window {
+            peer.incoming_unsequenced_group = unsequenced_group - index;
             peer.unsequenced_window = [0; peer::UNSEQUENCED_WINDOW_SIZE / 32];
         }
 
-        let window_idx = (unsequenced_group / 32) as usize % (peer::UNSEQUENCED_WINDOW_SIZE / 32);
-        let bit = 1u32 << (unsequenced_group % 32);
-        if peer.unsequenced_window[window_idx] & bit != 0 {
+        let word = &mut peer.unsequenced_window[usize::from(index / 32)];
+        let bit = 1u32 << (index % 32);
+        if *word & bit != 0 {
             return Ok(()); // duplicate
         }
-        peer.unsequenced_window[window_idx] |= bit;
+        *word |= bit;
 
         let packet = Packet::new(&data, PacketMode::Unsequenced);
         self.queue_receive_event(peer_idx, channel_id, packet);
@@ -1647,14 +1643,14 @@ impl Host {
             return;
         }
 
-        let data_total = (self.outgoing_bandwidth * elapsed) / 1000;
+        let data_total = u64::from(self.outgoing_bandwidth) * u64::from(elapsed) / 1000;
         if data_total == 0 && self.outgoing_bandwidth != 0 {
             return;
         }
 
         // If outgoing bandwidth is limited, adjust peer windows.
         if self.outgoing_bandwidth != 0 {
-            let bandwidth_per_peer = data_total / self.connected_peers as u32;
+            let bandwidth_per_peer = data_total / self.connected_peers as u64;
             let bandwidth_per_peer = std::cmp::max(bandwidth_per_peer, 1);
 
             for peer in &mut self.peers {
@@ -1663,12 +1659,12 @@ impl Host {
                 }
 
                 // Adjust window_size based on available bandwidth.
-                let window_bytes =
-                    bandwidth_per_peer * peer::WINDOW_SIZE_SCALE / peer.packet_throttle.max(1);
+                let window_bytes = bandwidth_per_peer * u64::from(peer::WINDOW_SIZE_SCALE)
+                    / u64::from(peer.packet_throttle.max(1));
                 peer.window_size = window_bytes.clamp(
-                    protocol::PROTOCOL_MINIMUM_WINDOW_SIZE,
-                    protocol::PROTOCOL_MAXIMUM_WINDOW_SIZE,
-                );
+                    protocol::PROTOCOL_MINIMUM_WINDOW_SIZE.into(),
+                    protocol::PROTOCOL_MAXIMUM_WINDOW_SIZE.into(),
+                ) as u32;
             }
         }
 
@@ -1692,9 +1688,13 @@ impl Host {
                 continue;
             }
 
-            // Check if peer needs a ping.
+            // Check if peer needs a ping. Commands in flight already test the connection.
             if peer.state == PeerState::Connected
-                && time::time_difference(service_time, peer.last_send_time) >= peer.ping_interval
+                && peer.outgoing_commands.is_empty()
+                && peer.sent_reliable_commands.is_empty()
+                && peer
+                    .last_acknowledge_time
+                    .is_none_or(|at| time::time_difference(service_time, at) >= peer.ping_interval)
             {
                 let peer = &mut self.peers[i];
                 let header = CommandHeader {
@@ -1705,76 +1705,52 @@ impl Host {
                 peer.queue_outgoing_command(header, Command::Ping, 0);
             }
 
-            // Check for reliable command timeouts.
-            // Process ALL timed-out commands, not just the first (matching C ENet).
-            loop {
-                let peer = &self.peers[i];
-                if peer.sent_reliable_commands.is_empty() {
-                    break;
+            // Send reliable commands again that were not acknowledged in time.
+            let peer = &mut self.peers[i];
+            let mut resend = Vec::new();
+            let mut timed_out = false;
+            let mut index = 0;
+            while let Some(cmd) = peer.sent_reliable_commands.get(index) {
+                if time::time_difference(service_time, cmd.sent_time) < cmd.round_trip_timeout {
+                    index += 1;
+                    continue;
                 }
-                let earliest = &peer.sent_reliable_commands[0];
-                if earliest.sent_time == 0 {
-                    break;
-                }
-                let earliest_sent_time = earliest.sent_time;
-                let earliest_rtt_timeout = earliest.round_trip_timeout;
-                let elapsed = time::time_difference(service_time, earliest_sent_time);
-                if elapsed < earliest_rtt_timeout {
-                    break;
-                }
+                let earliest = match peer.earliest_timeout {
+                    Some(at) if !time::time_less(cmd.sent_time, at) => at,
+                    _ => cmd.sent_time,
+                };
+                peer.earliest_timeout = Some(earliest);
 
-                // Track earliest_timeout for this peer.
-                let peer = &mut self.peers[i];
-                if peer.earliest_timeout == 0
-                    || time::time_less(earliest_sent_time, peer.earliest_timeout)
+                let waited = time::time_difference(service_time, earliest);
+                // The wait doubles with each attempt, so this many round trips went by.
+                let round_trips = 1u32 << (cmd.send_attempts - 1).min(31);
+                if waited >= peer.timeout_maximum
+                    || (round_trips >= peer.timeout_limit && waited >= peer.timeout_minimum)
                 {
-                    peer.earliest_timeout = earliest_sent_time;
-                }
-
-                let earliest_timeout = peer.earliest_timeout;
-                let timeout_minimum = peer.timeout_minimum;
-                let timeout_maximum = peer.timeout_maximum;
-                let send_attempts = peer.sent_reliable_commands[0].send_attempts;
-
-                // C ENet timeout: elapsed since earliest_timeout >= timeout_maximum,
-                // or exponential backoff: 2^send_attempts >= timeout_minimum
-                // and elapsed >= timeout_minimum * 2^send_attempts.
-                let elapsed_since_earliest = time::time_difference(service_time, earliest_timeout);
-                let timed_out = earliest_timeout != 0
-                    && (elapsed_since_earliest >= timeout_maximum
-                        || ((1u32 << send_attempts.min(15)) >= timeout_minimum
-                            && elapsed_since_earliest
-                                >= timeout_minimum * (1u32 << send_attempts.min(15))));
-
-                if timed_out {
-                    // Peer has timed out.
-                    tracing::warn!(
-                        peer_id = i,
-                        send_attempts,
-                        elapsed_ms = elapsed_since_earliest,
-                        "peer timed out"
-                    );
-                    let peer = &mut self.peers[i];
-                    peer.state = PeerState::Zombie;
-                    peer.event_data = 0;
-                    peer.needs_dispatch = true;
-                    self.dispatch_queue.push(i);
+                    tracing::warn!(peer_id = i, waited_ms = waited, "peer timed out");
+                    timed_out = true;
                     break;
                 }
 
-                // Retransmit: move from sent back to outgoing.
-                // Deduct reliable_data_in_transit (C ENet does this here).
-                let mut cmd = self.peers[i].sent_reliable_commands.pop_front().unwrap();
-                if cmd.packet_data_len > 0 {
-                    self.peers[i].reliable_data_in_transit = self.peers[i]
-                        .reliable_data_in_transit
-                        .saturating_sub(cmd.packet_data_len as u32);
-                }
-                cmd.round_trip_timeout =
-                    std::cmp::min(cmd.round_trip_timeout * 2, self.peers[i].timeout_maximum);
-                self.peers[i].outgoing_commands.push_front(cmd);
-
-                tracing::debug!(peer_id = i, "retransmitting timed-out reliable command");
+                let mut cmd = peer.sent_reliable_commands.remove(index).unwrap();
+                peer.reliable_data_in_transit = peer
+                    .reliable_data_in_transit
+                    .saturating_sub(cmd.packet_data_len as u32);
+                cmd.round_trip_timeout = cmd.round_trip_timeout.saturating_mul(2);
+                resend.push(cmd);
+            }
+            if timed_out {
+                peer.state = PeerState::Zombie;
+                peer.event_data = 0;
+                peer.needs_dispatch = true;
+                self.dispatch_queue.push(i);
+                continue;
+            }
+            if !resend.is_empty() {
+                tracing::debug!(peer_id = i, count = resend.len(), "resending commands");
+            }
+            for cmd in resend.into_iter().rev() {
+                peer.outgoing_commands.push_front(cmd);
             }
 
             // Expire incomplete unreliable fragment reassembly entries that have
@@ -1837,8 +1813,10 @@ impl Host {
 
                 let cmd_size = protocol::COMMAND_SIZES[protocol::COMMAND_ACKNOWLEDGE as usize];
 
-                // If adding this ACK would exceed MTU, flush.
-                if !commands.is_empty() && header_size(true) + current_size + cmd_size > mtu {
+                // Flush if adding this ACK would exceed what a datagram can hold.
+                if commands.len() == protocol::PROTOCOL_MAXIMUM_PACKET_COMMANDS
+                    || header_size(true) + current_size + cmd_size > mtu
+                {
                     let protocol_header = ProtocolHeader {
                         peer_id: self.peers[peer_idx].outgoing_peer_id,
                         session_id: self.peers[peer_idx].outgoing_session_id,
@@ -1868,6 +1846,7 @@ impl Host {
 
                 // Flow control: don't send more reliable data if the window is full.
                 if needs_ack
+                    && cmd.packet_data_len > 0
                     && self.peers[peer_idx].reliable_data_in_transit
                         >= self.peers[peer_idx].window_size
                 {
@@ -1889,10 +1868,10 @@ impl Host {
                     {
                         // Drop the entire fragment group (all commands with same sequence).
                         let dropped = self.peers[peer_idx].outgoing_commands.pop_front().unwrap();
-                        let rel_seq = dropped.reliable_sequence_number;
+                        let rel_seq = dropped.header.reliable_sequence_number;
                         let unrel_seq = dropped.unreliable_sequence_number;
                         while let Some(front) = self.peers[peer_idx].outgoing_commands.front() {
-                            if front.reliable_sequence_number == rel_seq
+                            if front.header.reliable_sequence_number == rel_seq
                                 && front.unreliable_sequence_number == unrel_seq
                             {
                                 self.peers[peer_idx].outgoing_commands.pop_front();
@@ -1907,41 +1886,16 @@ impl Host {
                 let mut cmd = self.peers[peer_idx].outgoing_commands.pop_front().unwrap();
 
                 if needs_ack {
-                    // Fragment commands already have their reliable sequence number
-                    // pre-assigned in queue_fragmented_command. Only assign sequence
-                    // numbers for non-fragment reliable commands.
-                    if cmd.header.reliable_sequence_number == 0 {
-                        let channel_id = cmd.header.channel_id;
-                        if channel_id != 0xFF
-                            && (channel_id as usize) < self.peers[peer_idx].channels.len()
-                        {
-                            let channel = &mut self.peers[peer_idx].channels[channel_id as usize];
-                            channel.outgoing_reliable_sequence_number =
-                                channel.outgoing_reliable_sequence_number.wrapping_add(1);
-                            cmd.reliable_sequence_number =
-                                channel.outgoing_reliable_sequence_number;
-                            cmd.header.reliable_sequence_number = cmd.reliable_sequence_number;
-                        } else {
-                            self.peers[peer_idx].outgoing_reliable_sequence_number = self.peers
-                                [peer_idx]
-                                .outgoing_reliable_sequence_number
-                                .wrapping_add(1);
-                            cmd.reliable_sequence_number =
-                                self.peers[peer_idx].outgoing_reliable_sequence_number;
-                            cmd.header.reliable_sequence_number = cmd.reliable_sequence_number;
-                        }
-                    } else {
-                        cmd.reliable_sequence_number = cmd.header.reliable_sequence_number;
-                    }
                     has_sent_time = true;
                 }
 
                 let cmd_type = cmd.header.command & 0x0F;
                 let cmd_size = protocol::COMMAND_SIZES[cmd_type as usize] + cmd.packet_data_len;
 
-                // Flush if adding this command would exceed MTU.
+                // Flush if adding this command would exceed what a datagram can hold.
                 if !commands.is_empty()
-                    && header_size(has_sent_time) + current_size + cmd_size > mtu
+                    && (commands.len() == protocol::PROTOCOL_MAXIMUM_PACKET_COMMANDS
+                        || header_size(has_sent_time) + current_size + cmd_size > mtu)
                 {
                     let protocol_header = ProtocolHeader {
                         peer_id: self.peers[peer_idx].outgoing_peer_id,
@@ -1969,11 +1923,8 @@ impl Host {
 
                 if needs_ack {
                     if cmd.round_trip_timeout == 0 {
-                        cmd.round_trip_timeout = std::cmp::max(
-                            self.peers[peer_idx].round_trip_time
-                                + 4 * self.peers[peer_idx].round_trip_time_variance,
-                            self.peers[peer_idx].timeout_minimum,
-                        );
+                        cmd.round_trip_timeout = self.peers[peer_idx].round_trip_time
+                            + 4 * self.peers[peer_idx].round_trip_time_variance;
                     }
                     if cmd.packet_data_len > 0 {
                         self.peers[peer_idx].reliable_data_in_transit += cmd.packet_data_len as u32;

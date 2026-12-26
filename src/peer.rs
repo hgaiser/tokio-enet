@@ -49,7 +49,7 @@ pub const TIMEOUT_LIMIT: u32 = 32;
 pub const TIMEOUT_MINIMUM: u32 = 5000;
 pub const TIMEOUT_MAXIMUM: u32 = 30000;
 pub const PING_INTERVAL: u32 = 500;
-pub const UNSEQUENCED_WINDOWS: usize = 64;
+pub const FREE_UNSEQUENCED_WINDOWS: u16 = 32;
 pub const UNSEQUENCED_WINDOW_SIZE: usize = 1024;
 
 /// A queued acknowledgement to be sent.
@@ -63,7 +63,6 @@ pub struct Acknowledgement {
 /// A command waiting to be sent or awaiting acknowledgement.
 #[derive(Debug, Clone)]
 pub struct OutgoingCommand {
-    pub reliable_sequence_number: u16,
     pub unreliable_sequence_number: u16,
     pub sent_time: u32,
     pub round_trip_timeout: u32,
@@ -123,9 +122,11 @@ pub struct Peer {
     pub(crate) timeout_maximum: u32,
     pub(crate) ping_interval: u32,
     pub(crate) last_send_time: u32,
-    pub(crate) last_receive_time: u32,
+    /// When the last acknowledgement arrived. None before the first one.
+    pub(crate) last_acknowledge_time: Option<u32>,
     pub(crate) next_timeout: u32,
-    pub(crate) earliest_timeout: u32,
+    /// When the oldest command that timed out was sent, since the last acknowledgement.
+    pub(crate) earliest_timeout: Option<u32>,
 
     // Packet loss tracking.
     pub(crate) packet_loss_epoch: u32,
@@ -193,9 +194,9 @@ impl Peer {
             timeout_maximum: TIMEOUT_MAXIMUM,
             ping_interval: PING_INTERVAL,
             last_send_time: 0,
-            last_receive_time: 0,
+            last_acknowledge_time: None,
             next_timeout: 0,
-            earliest_timeout: 0,
+            earliest_timeout: None,
             packet_loss_epoch: 0,
             packets_sent: 0,
             packets_lost: 0,
@@ -257,7 +258,7 @@ impl Peer {
         let header = CommandHeader {
             command: protocol::COMMAND_THROTTLE_CONFIGURE | COMMAND_FLAG_ACKNOWLEDGE,
             channel_id: 0xFF,
-            reliable_sequence_number: 0, // assigned when sent
+            reliable_sequence_number: 0, // assigned when queued
         };
         let command = Command::ThrottleConfigure {
             packet_throttle_interval: interval,
@@ -357,7 +358,7 @@ impl Peer {
                 let header = CommandHeader {
                     command: protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
                     channel_id,
-                    reliable_sequence_number: 0, // assigned when sent
+                    reliable_sequence_number: 0, // assigned when queued
                 };
                 let command = Command::SendReliable {
                     data_length: data_len as u16,
@@ -458,15 +459,13 @@ impl Peer {
             protocol::COMMAND_SEND_UNRELIABLE_FRAGMENT
         };
 
-        // For reliable fragments, C ENet assigns each fragment its own reliable sequence
-        // number. The start_sequence_number is the seq of the first fragment.
+        // The start_sequence_number is the number of the first fragment: a reliable fragment takes a
+        // reliable number of its own when it is queued, unreliable ones share one number.
+        let channel = &mut self.channels[channel_id as usize];
+        let last_reliable = channel.outgoing_reliable_sequence_number;
         let start_sequence_number = if is_reliable {
-            let channel = &mut self.channels[channel_id as usize];
-            channel.outgoing_reliable_sequence_number =
-                channel.outgoing_reliable_sequence_number.wrapping_add(1);
-            channel.outgoing_reliable_sequence_number
+            last_reliable.wrapping_add(1)
         } else {
-            let channel = &mut self.channels[channel_id as usize];
             channel.outgoing_unreliable_sequence_number =
                 channel.outgoing_unreliable_sequence_number.wrapping_add(1);
             channel.outgoing_unreliable_sequence_number
@@ -484,25 +483,11 @@ impl Peer {
                 cmd_flags |= COMMAND_FLAG_ACKNOWLEDGE;
             }
 
-            // C ENet gives each reliable fragment its own sequence number.
-            let fragment_reliable_seq = if is_reliable {
-                if i == 0 {
-                    start_sequence_number
-                } else {
-                    let channel = &mut self.channels[channel_id as usize];
-                    channel.outgoing_reliable_sequence_number =
-                        channel.outgoing_reliable_sequence_number.wrapping_add(1);
-                    channel.outgoing_reliable_sequence_number
-                }
-            } else {
-                // The receiver orders unreliable packets by the reliable one before them.
-                self.channels[channel_id as usize].outgoing_reliable_sequence_number
-            };
-
             let header = CommandHeader {
                 command: cmd_flags,
                 channel_id,
-                reliable_sequence_number: fragment_reliable_seq,
+                // The receiver orders unreliable packets by the reliable one before them.
+                reliable_sequence_number: last_reliable,
             };
 
             let fragment_data_len = fragment_data.len();
@@ -596,53 +581,18 @@ impl Peer {
 
     /// Reset the peer (hard disconnect, no notification).
     pub fn reset(&mut self) {
-        self.state = PeerState::Disconnected;
-        self.outgoing_peer_id = protocol::PROTOCOL_MAXIMUM_PEER_ID as u16;
-        self.connect_id = 0;
-        // Increment session IDs to prevent stale packets being accepted.
-        self.incoming_session_id = self.incoming_session_id.wrapping_add(1) & 0x03;
-        self.outgoing_session_id = self.outgoing_session_id.wrapping_add(1) & 0x03;
-        self.channels.clear();
-        self.acknowledgements.clear();
-        self.outgoing_commands.clear();
-        self.sent_reliable_commands.clear();
-        self.round_trip_time = DEFAULT_ROUND_TRIP_TIME;
-        self.round_trip_time_variance = 0;
-        self.last_round_trip_time = DEFAULT_ROUND_TRIP_TIME;
-        self.last_round_trip_time_variance = 0;
-        self.lowest_round_trip_time = DEFAULT_ROUND_TRIP_TIME;
-        self.highest_round_trip_time_variance = 0;
-        self.packet_throttle = DEFAULT_PACKET_THROTTLE;
-        self.packet_throttle_limit = PACKET_THROTTLE_SCALE;
-        self.packet_throttle_counter = 0;
-        self.packet_throttle_epoch = 0;
-        self.packet_loss_epoch = 0;
-        self.packets_sent = 0;
-        self.packets_lost = 0;
-        self.packet_loss = 0;
-        self.packet_loss_variance = 0;
-        self.reliable_data_in_transit = 0;
-        self.outgoing_reliable_sequence_number = 0;
-        self.incoming_unsequenced_group = 0;
-        self.outgoing_unsequenced_group = 0;
-        self.unsequenced_window = [0; UNSEQUENCED_WINDOW_SIZE / 32];
-        self.event_data = 0;
-        self.total_waiting_data = 0;
-        self.needs_dispatch = false;
-        self.continue_sending = false;
-        self.incoming_bandwidth = 0;
-        self.outgoing_bandwidth = 0;
-        self.incoming_data_total = 0;
-        self.outgoing_data_total = 0;
-        self.last_send_time = 0;
-        self.last_receive_time = 0;
-        self.next_timeout = 0;
-        self.earliest_timeout = 0;
+        // Changed session IDs prevent stale packets from being accepted.
+        let next_session = |id: u8| id.wrapping_add(1) & 0x03;
+        *self = Self {
+            outgoing_session_id: next_session(self.outgoing_session_id),
+            incoming_session_id: next_session(self.incoming_session_id),
+            ..Self::new(self.id, self.address)
+        };
     }
 
     pub(crate) fn queue_outgoing_command(
         &mut self,
-        header: CommandHeader,
+        mut header: CommandHeader,
         command: Command,
         packet_data_len: usize,
     ) {
@@ -678,8 +628,18 @@ impl Peer {
             _ => 0,
         };
 
+        // A command that must be acknowledged takes the next number of its channel here, so the
+        // numbers follow the order in which commands were queued.
+        if header.needs_acknowledge() {
+            let last = match self.channels.get_mut(header.channel_id as usize) {
+                Some(channel) => &mut channel.outgoing_reliable_sequence_number,
+                None => &mut self.outgoing_reliable_sequence_number,
+            };
+            *last = last.wrapping_add(1);
+            header.reliable_sequence_number = *last;
+        }
+
         let outgoing = OutgoingCommand {
-            reliable_sequence_number: 0, // assigned when sent
             unreliable_sequence_number,
             sent_time: 0,
             round_trip_timeout: 0,
@@ -749,30 +709,23 @@ impl Peer {
         }
     }
 
-    /// Update RTT from an acknowledged packet.
-    pub(crate) fn update_round_trip_time(&mut self, round_trip_time: u32) {
-        if self.round_trip_time == 0 {
-            return;
-        }
-
-        let round_trip_time = round_trip_time.max(1);
-
-        // Exponential moving average, matching C ENet signed arithmetic.
-        let diff = round_trip_time.abs_diff(self.round_trip_time);
-
-        self.round_trip_time_variance -= self.round_trip_time_variance / 4;
-
-        if round_trip_time >= self.round_trip_time {
-            self.round_trip_time += (round_trip_time - self.round_trip_time) / 8;
-            let variance_delta = (diff as i32 - self.round_trip_time_variance as i32) / 4;
-            self.round_trip_time_variance =
-                (self.round_trip_time_variance as i32 + variance_delta) as u32;
+    /// Update the round-trip time with that of a command acknowledged at `now`.
+    pub(crate) fn update_round_trip_time(&mut self, round_trip_time: u32, now: u32) {
+        if self.last_acknowledge_time.is_some() {
+            self.throttle(round_trip_time);
+            let diff = round_trip_time.abs_diff(self.round_trip_time);
+            self.round_trip_time_variance -= self.round_trip_time_variance / 4;
+            self.round_trip_time_variance += diff / 4;
+            if round_trip_time >= self.round_trip_time {
+                self.round_trip_time += diff / 8;
+            } else {
+                self.round_trip_time -= diff / 8;
+            }
         } else {
-            self.round_trip_time -= (self.round_trip_time - round_trip_time) / 8;
-            let variance_delta = (diff as i32 - self.round_trip_time_variance as i32) / 4;
-            self.round_trip_time_variance =
-                (self.round_trip_time_variance as i32 + variance_delta) as u32;
+            self.round_trip_time = round_trip_time;
+            self.round_trip_time_variance = round_trip_time.div_ceil(2);
         }
+        self.last_acknowledge_time = Some(now);
 
         if self.round_trip_time < self.lowest_round_trip_time {
             self.lowest_round_trip_time = self.round_trip_time;
@@ -783,7 +736,7 @@ impl Peer {
         }
 
         if self.packet_throttle_epoch == 0
-            || time::time_difference(self.last_receive_time, self.packet_throttle_epoch)
+            || time::time_difference(now, self.packet_throttle_epoch)
                 >= self.packet_throttle_interval
         {
             self.last_round_trip_time = self.lowest_round_trip_time;
@@ -791,7 +744,7 @@ impl Peer {
                 std::cmp::max(self.highest_round_trip_time_variance, 1);
             self.lowest_round_trip_time = self.round_trip_time;
             self.highest_round_trip_time_variance = self.round_trip_time_variance;
-            self.packet_throttle_epoch = self.last_receive_time;
+            self.packet_throttle_epoch = now;
         }
 
         tracing::debug!(

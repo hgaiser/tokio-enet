@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use crate::Error;
 use crate::channel::Channel;
@@ -9,32 +10,6 @@ use crate::protocol::header::CommandHeader;
 use crate::protocol::{self, COMMAND_FLAG_ACKNOWLEDGE, PROTOCOL_MAXIMUM_FRAGMENT_COUNT};
 use crate::time;
 
-/// Opaque peer identifier. Index into the host's peer array.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PeerId(pub usize);
-
-impl std::fmt::Display for PeerId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Peer connection state, matching the C ENet state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PeerState {
-    Disconnected,
-    Connecting,
-    AcknowledgingConnect,
-    ConnectionPending,
-    ConnectionSucceeded,
-    Connected,
-    DisconnectLater,
-    Disconnecting,
-    AcknowledgingDisconnect,
-    Zombie,
-}
-
-// Constants matching C ENet defaults.
 pub const DEFAULT_ROUND_TRIP_TIME: u32 = 500;
 pub const DEFAULT_PACKET_THROTTLE: u32 = 32;
 pub const PACKET_THROTTLE_SCALE: u32 = 32;
@@ -52,7 +27,101 @@ pub const PING_INTERVAL: u32 = 500;
 pub const FREE_UNSEQUENCED_WINDOWS: u16 = 32;
 pub const UNSEQUENCED_WINDOW_SIZE: usize = 1024;
 
-/// A queued acknowledgement to be sent.
+/// Identifies one connection of a [`Host`](crate::Host). Once the connection ended, its ID stays
+/// invalid: a later connection never gets the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PeerId {
+    /// The place in the host's peer array, which is also the number on the wire.
+    pub(crate) index: u16,
+    /// How many connections used that place before.
+    pub(crate) generation: u32,
+}
+
+impl std::fmt::Display for PeerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.index, self.generation)
+    }
+}
+
+/// The state of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeerState {
+    /// Waits for the remote host to accept the connection.
+    Connecting,
+    /// Packets can be sent and received.
+    Connected,
+    /// Ends once the remote host confirmed it, or no longer answers.
+    Disconnecting,
+}
+
+/// The states of C ENet that this crate uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    /// A free place.
+    Disconnected,
+    Connecting,
+    /// The remote host asked to connect, and has not confirmed the answer yet.
+    AcknowledgingConnect,
+    Connected,
+    /// Disconnects once all queued commands are acknowledged.
+    DisconnectLater,
+    Disconnecting,
+    /// The connection ended. Its last commands still go out, then the place is free.
+    Zombie,
+}
+
+/// How a peer adapts to the network: it drops part of the unreliable packets while the round trip
+/// takes longer than usual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Throttle {
+    /// Over which time the usual round trip is measured. Default: 5 s.
+    pub interval: Duration,
+    /// How much more is sent after each good round trip, in steps of 1/32. Default: 2.
+    pub acceleration: u32,
+    /// How much less is sent after each slow round trip, in steps of 1/32. 0 never drops a packet.
+    /// Default: 2.
+    pub deceleration: u32,
+}
+
+impl Default for Throttle {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_millis(PACKET_THROTTLE_INTERVAL.into()),
+            acceleration: PACKET_THROTTLE_ACCELERATION,
+            deceleration: PACKET_THROTTLE_DECELERATION,
+        }
+    }
+}
+
+/// When a peer that no longer answers counts as gone. A command that needs an answer is sent again
+/// until then, with waits that grow up to a second. This is checked whenever one is sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// The peer can be gone after `minimum` once a command was sent again often enough: n times,
+    /// where 2^n is this number. Default: 32, which is 5 times.
+    pub limit: u32,
+    /// The shortest time without an answer after which the peer is gone. Default: 5 s.
+    pub minimum: Duration,
+    /// The time without an answer after which the peer is gone, however often a command was sent
+    /// again. Default: 30 s.
+    pub maximum: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            limit: TIMEOUT_LIMIT,
+            minimum: Duration::from_millis(TIMEOUT_MINIMUM.into()),
+            maximum: Duration::from_millis(TIMEOUT_MAXIMUM.into()),
+        }
+    }
+}
+
+/// ENet's time: whole milliseconds, in 32 bits.
+fn millis(duration: Duration) -> u32 {
+    duration.as_millis().try_into().unwrap_or(u32::MAX)
+}
+
 #[derive(Debug, Clone)]
 pub struct Acknowledgement {
     pub sent_time: u16,
@@ -80,7 +149,7 @@ pub struct OutgoingCommand {
 /// An ENet peer representing a remote endpoint.
 pub struct Peer {
     pub(crate) id: PeerId,
-    pub(crate) state: PeerState,
+    pub(crate) state: State,
     pub(crate) address: SocketAddr,
     pub(crate) channels: Vec<Channel>,
 
@@ -121,7 +190,6 @@ pub struct Peer {
     pub(crate) timeout_minimum: u32,
     pub(crate) timeout_maximum: u32,
     pub(crate) ping_interval: u32,
-    pub(crate) last_send_time: u32,
     /// When the last acknowledgement arrived. None before the first one.
     pub(crate) last_acknowledge_time: Option<u32>,
     pub(crate) next_timeout: u32,
@@ -149,25 +217,21 @@ pub struct Peer {
     pub(crate) outgoing_unsequenced_group: u16,
     pub(crate) unsequenced_window: [u32; UNSEQUENCED_WINDOW_SIZE / 32],
 
-    // Event data for connect/disconnect events.
+    // What the connect or disconnect_later carries.
     pub(crate) event_data: u32,
     pub(crate) total_waiting_data: usize,
-
-    // Dispatch flags.
-    pub(crate) needs_dispatch: bool,
-    pub(crate) continue_sending: bool,
 }
 
 impl Peer {
     pub(crate) fn new(id: PeerId, address: SocketAddr) -> Self {
         Self {
             id,
-            state: PeerState::Disconnected,
+            state: State::Disconnected,
             address,
             channels: Vec::new(),
             connect_id: 0,
             outgoing_peer_id: protocol::PROTOCOL_MAXIMUM_PEER_ID as u16,
-            incoming_peer_id: id.0 as u16,
+            incoming_peer_id: id.index,
             outgoing_session_id: 0xFF,
             incoming_session_id: 0xFF,
             round_trip_time: DEFAULT_ROUND_TRIP_TIME,
@@ -193,7 +257,6 @@ impl Peer {
             timeout_minimum: TIMEOUT_MINIMUM,
             timeout_maximum: TIMEOUT_MAXIMUM,
             ping_interval: PING_INTERVAL,
-            last_send_time: 0,
             last_acknowledge_time: None,
             next_timeout: 0,
             earliest_timeout: None,
@@ -214,8 +277,6 @@ impl Peer {
             unsequenced_window: [0; UNSEQUENCED_WINDOW_SIZE / 32],
             event_data: 0,
             total_waiting_data: 0,
-            needs_dispatch: false,
-            continue_sending: false,
         }
     }
 
@@ -224,9 +285,22 @@ impl Peer {
         self.id
     }
 
-    /// Get the current peer state.
+    /// Get the state of the connection.
     pub fn state(&self) -> PeerState {
-        self.state
+        match self.state {
+            State::Connecting | State::AcknowledgingConnect => PeerState::Connecting,
+            State::Connected => PeerState::Connected,
+            _ => PeerState::Disconnecting,
+        }
+    }
+
+    /// Whether the host's user knows this connection: it asked for it, or was told about it, and
+    /// was not told that it ended.
+    pub(crate) fn is_known(&self) -> bool {
+        matches!(
+            self.state,
+            State::Connecting | State::Connected | State::DisconnectLater | State::Disconnecting
+        )
     }
 
     /// Get the peer's remote address.
@@ -234,9 +308,16 @@ impl Peer {
         self.address
     }
 
-    /// Get the mean round-trip time in milliseconds.
-    pub fn round_trip_time(&self) -> u32 {
-        self.round_trip_time
+    /// Move the peer to a new address, for a client whose address changed: datagrams from the new
+    /// address are the peer's from now on, and the peer's sends go there. The caller decides
+    /// whether the new address is trustworthy.
+    pub fn set_address(&mut self, address: SocketAddr) {
+        self.address = address;
+    }
+
+    /// Get the mean round-trip time.
+    pub fn round_trip_time(&self) -> Duration {
+        Duration::from_millis(self.round_trip_time.into())
     }
 
     /// Get the number of channels.
@@ -249,8 +330,14 @@ impl Peer {
         self.mtu
     }
 
-    /// Configure throttle parameters.
-    pub fn configure_throttle(&mut self, interval: u32, acceleration: u32, deceleration: u32) {
+    /// Set how the peer adapts to the network, on both sides of the connection.
+    pub fn set_throttle(&mut self, throttle: Throttle) {
+        let interval = millis(throttle.interval);
+        let Throttle {
+            acceleration,
+            deceleration,
+            ..
+        } = throttle;
         self.packet_throttle_interval = interval;
         self.packet_throttle_acceleration = acceleration;
         self.packet_throttle_deceleration = deceleration;
@@ -268,33 +355,25 @@ impl Peer {
         self.queue_outgoing_command(header, command, 0);
     }
 
-    /// Configure timeout parameters.
-    pub fn set_timeout(&mut self, limit: u32, minimum: u32, maximum: u32) {
-        self.timeout_limit = if limit != 0 { limit } else { TIMEOUT_LIMIT };
-        self.timeout_minimum = if minimum != 0 {
-            minimum
-        } else {
-            TIMEOUT_MINIMUM
-        };
-        self.timeout_maximum = if maximum != 0 {
-            maximum
-        } else {
-            TIMEOUT_MAXIMUM
-        };
+    /// Set when the peer counts as gone.
+    pub fn set_timeouts(&mut self, timeouts: Timeouts) {
+        self.timeout_limit = timeouts.limit;
+        self.timeout_minimum = millis(timeouts.minimum);
+        self.timeout_maximum = millis(timeouts.maximum);
     }
 
-    /// Set the ping interval in milliseconds.
-    pub fn set_ping_interval(&mut self, interval: u32) {
-        self.ping_interval = if interval != 0 {
-            interval
-        } else {
-            PING_INTERVAL
-        };
+    /// Set how long the connection may be quiet before a ping tests it. Default: 500 ms.
+    pub fn set_ping_interval(&mut self, interval: Duration) {
+        self.ping_interval = millis(interval).max(1);
     }
 
-    /// Queue a packet for sending on the given channel.
+    /// Queue a packet for the given channel. It goes out with the next [`Host::recv`] or
+    /// [`Host::flush`].
+    ///
+    /// [`Host::recv`]: crate::Host::recv
+    /// [`Host::flush`]: crate::Host::flush
     pub fn send(&mut self, channel_id: u8, packet: Packet) -> Result<(), Error> {
-        if self.state != PeerState::Connected {
+        if self.state != State::Connected {
             return Err(Error::PeerNotConnected);
         }
         if channel_id as usize >= self.channels.len() {
@@ -519,74 +598,62 @@ impl Peer {
         Ok(())
     }
 
-    /// Initiate a graceful disconnect.
-    pub fn disconnect(&mut self, data: u32) {
-        if self.state == PeerState::Disconnected
-            || self.state == PeerState::Zombie
-            || self.state == PeerState::Disconnecting
-            || self.state == PeerState::AcknowledgingDisconnect
+    /// Tell the remote host that the connection ends.
+    pub(crate) fn disconnect(&mut self, data: u32) {
+        // Without a connection there is nothing to confirm: tell it once.
+        let (state, flag) = match self.state {
+            State::Connected | State::DisconnectLater => {
+                (State::Disconnecting, COMMAND_FLAG_ACKNOWLEDGE)
+            }
+            State::Connecting | State::AcknowledgingConnect => {
+                (State::Zombie, protocol::COMMAND_FLAG_UNSEQUENCED)
+            }
+            State::Disconnected | State::Disconnecting | State::Zombie => return,
+        };
+        self.state = state;
+        self.queue_disconnect(flag, data);
+    }
+
+    /// [`Self::disconnect`] once all queued commands are acknowledged.
+    pub(crate) fn disconnect_later(&mut self, data: u32) {
+        if matches!(self.state, State::Connected | State::DisconnectLater)
+            && self.has_outgoing_commands()
         {
-            return;
+            self.state = State::DisconnectLater;
+            self.event_data = data;
+        } else {
+            self.disconnect(data);
         }
+    }
 
-        self.state = PeerState::Disconnecting;
-
+    /// Queue a disconnect command. `flag` tells whether the remote host confirms it.
+    pub(crate) fn queue_disconnect(&mut self, flag: u8, data: u32) {
         let header = CommandHeader {
-            command: protocol::COMMAND_DISCONNECT | COMMAND_FLAG_ACKNOWLEDGE,
+            command: protocol::COMMAND_DISCONNECT | flag,
             channel_id: 0xFF,
             reliable_sequence_number: 0,
         };
-        let command = Command::Disconnect { data };
-        self.queue_outgoing_command(header, command, 0);
-
-        // If we have no reliable commands in flight, go straight to zombie state.
-        // The disconnect command itself is still in outgoing_commands and will be
-        // sent by send_outgoing_commands on the next service tick.
-        if self.sent_reliable_commands.is_empty() {
-            self.state = PeerState::Zombie;
-        }
+        self.queue_outgoing_command(header, Command::Disconnect { data }, 0);
     }
 
-    /// Initiate a graceful disconnect after all queued packets are sent.
-    pub fn disconnect_later(&mut self, data: u32) {
-        if (self.state != PeerState::Connected && self.state != PeerState::DisconnectLater)
-            || (self.sent_reliable_commands.is_empty() && self.outgoing_commands.is_empty())
-        {
-            self.disconnect(data);
-            return;
-        }
-
-        self.state = PeerState::DisconnectLater;
-        self.event_data = data;
+    pub(crate) fn clear_queues(&mut self) {
+        self.acknowledgements.clear();
+        self.outgoing_commands.clear();
+        self.sent_reliable_commands.clear();
     }
 
-    /// Immediately disconnect without notifying the remote peer.
-    pub fn disconnect_now(&mut self, data: u32) {
-        if self.state == PeerState::Disconnected {
-            return;
-        }
-
-        if self.state != PeerState::Zombie && self.state != PeerState::Disconnecting {
-            let header = CommandHeader {
-                command: protocol::COMMAND_DISCONNECT | protocol::COMMAND_FLAG_UNSEQUENCED,
-                channel_id: 0xFF,
-                reliable_sequence_number: 0,
-            };
-            let command = Command::Disconnect { data };
-            self.queue_outgoing_command(header, command, 0);
-        }
-
-        self.reset();
-    }
-
-    /// Reset the peer (hard disconnect, no notification).
-    pub fn reset(&mut self) {
+    /// Free the place for another connection.
+    pub(crate) fn reset(&mut self) {
         // Changed session IDs prevent stale packets from being accepted.
         let next_session = |id: u8| id.wrapping_add(1) & 0x03;
+        let id = PeerId {
+            generation: self.id.generation.wrapping_add(1),
+            ..self.id
+        };
         *self = Self {
             outgoing_session_id: next_session(self.outgoing_session_id),
             incoming_session_id: next_session(self.incoming_session_id),
-            ..Self::new(self.id, self.address)
+            ..Self::new(id, self.address)
         };
     }
 

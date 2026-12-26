@@ -15,8 +15,9 @@ type RecvFromFuture<'a> =
 /// over a custom transport, such as a userspace network stack, and pass it to
 /// [`Host::from_socket`](crate::Host::from_socket).
 ///
-/// The future of [`recv_from`](Self::recv_from) must be cancel safe, as tokio's is: the host
-/// drops it when its service timeout ends, and a datagram must not be lost when that happens.
+/// The futures must be cancel safe, as tokio's are, because the host drops them. A dropped
+/// [`recv_from`](Self::recv_from) must not lose a datagram. After a dropped
+/// [`send_to`](Self::send_to), the host sends the same datagram again.
 pub trait UdpSocketImpl: Send + Sync + 'static {
     /// Send data to the given address.
     fn send_to<'a>(&'a self, buf: &'a [u8], addr: SocketAddr) -> SendToFuture<'a>;

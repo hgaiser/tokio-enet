@@ -31,6 +31,23 @@ pub struct IncomingCommand {
     pub(crate) fragment_count: u32,
 }
 
+impl IncomingCommand {
+    /// What orders unreliable commands: the numbers for [`is_newer`].
+    pub(crate) fn unreliable_order(&self) -> (u16, u16) {
+        (
+            self.reliable_sequence_number,
+            self.unreliable_sequence_number,
+        )
+    }
+}
+
+/// Whether an unreliable command was sent after another one. A sender counts its unreliable commands
+/// from 1 again after each reliable command, so the number of that reliable command comes first.
+pub(crate) fn is_newer(command: (u16, u16), other: (u16, u16)) -> bool {
+    let ahead = |a: u16, b: u16| a != b && a.wrapping_sub(b) <= 0x7FFF;
+    ahead(command.0, other.0) || (command.0 == other.0 && ahead(command.1, other.1))
+}
+
 /// Per-channel state for sequencing and reassembly.
 #[derive(Debug, Default)]
 pub struct Channel {
@@ -47,14 +64,12 @@ pub struct Channel {
 }
 
 impl Channel {
-    /// Whether an unreliable command is newer than the newest one so far. A sender counts its
-    /// unreliable commands from 1 again after each reliable command, so the number of the reliable
-    /// command (`reliable_seq`) comes first.
+    /// Whether an unreliable command is newer than the newest one so far.
     pub(crate) fn is_newer_unreliable(&self, reliable_seq: u16, unreliable_seq: u16) -> bool {
-        let ahead = |a: u16, b: u16| a != b && a.wrapping_sub(b) <= 0x7FFF;
-        let (newest_reliable, newest) = self.incoming_unreliable_order;
-        ahead(reliable_seq, newest_reliable)
-            || (reliable_seq == newest_reliable && ahead(unreliable_seq, newest))
+        is_newer(
+            (reliable_seq, unreliable_seq),
+            self.incoming_unreliable_order,
+        )
     }
 
     pub(crate) fn reset(&mut self) {

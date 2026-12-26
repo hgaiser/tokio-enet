@@ -1,5 +1,6 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tokio::time::timeout;
 use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode};
 
 /// Every packet arrives when unreliable ones, whole and in fragments, are sent after reliable ones.
@@ -17,17 +18,17 @@ async fn unreliable_packets_arrive_after_reliable_ones() {
     let (mut server, mut client) = (host(4), host(1));
     let peer = client.connect(server.local_addr().unwrap(), 1, 0).unwrap();
 
-    let step = Duration::from_millis(5);
-    let mut connected = 0;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while connected < 2 && Instant::now() < deadline {
-        for host in [&mut client, &mut server] {
-            if let Some(Event::Connect { .. }) = host.service(step).await.unwrap() {
-                connected += 1;
+    let wait = Duration::from_secs(5);
+    let both = async {
+        let (mut on_client, mut on_server) = (false, false);
+        while !(on_client && on_server) {
+            tokio::select! {
+                event = client.recv() => on_client |= matches!(event, Ok(Event::Connect { .. })),
+                event = server.recv() => on_server |= matches!(event, Ok(Event::Connect { .. })),
             }
         }
-    }
-    assert_eq!(connected, 2);
+    };
+    timeout(wait, both).await.unwrap();
 
     let packets = [
         (UnreliableSequenced, 10),
@@ -42,19 +43,16 @@ async fn unreliable_packets_arrive_after_reliable_ones() {
     for (index, (mode, size)) in packets.into_iter().enumerate() {
         let data = vec![index as u8; size];
         let to = client.peer_mut(peer).unwrap();
-        to.send(0, Packet::new(&data, mode)).unwrap();
-        client.flush().await.unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
-        let mut arrived = false;
-        while !arrived && Instant::now() < deadline {
-            if let Some(Event::Receive { packet, .. }) = server.service(step).await.unwrap() {
-                assert_eq!(packet.data(), data);
-                arrived = true;
+        to.send(0, Packet::new(data.clone(), mode)).unwrap();
+        let event = async {
+            tokio::select! {
+                event = client.recv() => panic!("{event:?}"),
+                event = server.recv() => event.unwrap(),
             }
-            client.service(step).await.unwrap();
-        }
-        if !arrived {
-            missing.push((index, mode, size));
+        };
+        match timeout(Duration::from_millis(500), event).await {
+            Ok(Event::Receive { packet, .. }) => assert_eq!(packet.data(), data),
+            other => missing.push((index, mode, size, other)),
         }
     }
     assert!(missing.is_empty(), "lost: {missing:?}");

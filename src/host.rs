@@ -711,8 +711,11 @@ impl Host {
 
         // Queue acknowledgment if the command requires it.
         // sent_time is guaranteed to be Some here (validated above).
+        // Before the other side confirms the connection, its packets are dropped above: without an
+        // acknowledgement, it sends them again (C ENet behavior).
         if cmd_header.needs_acknowledge()
             && let Some(idx) = peer_idx
+            && self.peers[idx].state != State::AcknowledgingConnect
         {
             self.peers[idx].queue_acknowledgement(
                 cmd_header.channel_id,

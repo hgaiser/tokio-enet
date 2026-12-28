@@ -314,3 +314,36 @@ async fn a_connection_that_never_completed_is_not_reported() {
     assert!(matches!(client[..], [.., Event::Disconnect { .. }]));
     assert!(server.is_empty(), "{server:?}");
 }
+
+/// The client's first packets can overtake its acknowledgement of the VerifyConnect, or that one
+/// gets lost. The server does not know the connection yet, and must not confirm what it drops.
+#[tokio::test(start_paused = true)]
+async fn packets_before_the_connection_is_confirmed_are_not_lost() {
+    let mut link = link();
+    let id = link.client.connect(link.server_address, 2, 42).unwrap();
+    // Datagram 0 is the connect request, and datagram 1 confirms the VerifyConnect: lose that one.
+    let mut count = 0;
+    link.client_socket.drop_if(move |_| {
+        count += 1;
+        count == 2
+    });
+    let (mut client, mut server) = (Vec::new(), Vec::new());
+    while client.is_empty() {
+        let (c, s) = run(&mut link, Duration::from_millis(1)).await;
+        client.extend(c);
+        server.extend(s);
+    }
+    assert!(server.is_empty(), "{server:?}");
+    run(&mut link, Duration::from_millis(1)).await;
+    send(&mut link, id, [1], PacketMode::ReliableSequenced);
+    // This one goes in fragments.
+    send(&mut link, id, vec![2; 5000], PacketMode::ReliableSequenced);
+    server.extend(run(&mut link, Duration::from_secs(10)).await.1);
+    send(&mut link, id, [3], PacketMode::ReliableSequenced);
+    server.extend(run(&mut link, Duration::from_secs(5)).await.1);
+    assert!(
+        matches!(server[0], Event::Connect { data: 42, .. }),
+        "{server:?}"
+    );
+    assert_eq!(received(&server), [vec![1], vec![2; 5000], vec![3]]);
+}
